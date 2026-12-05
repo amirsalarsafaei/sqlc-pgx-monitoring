@@ -138,6 +138,22 @@ func (s *DBTracerSuite) TestQuery() {
 			status:      codes.Error,
 		},
 		{
+			name:        "context canceled",
+			sql:         getUserSQL,
+			err:         fmt.Errorf("query: %w", context.Canceled),
+			spanAttrs:   []attribute.KeyValue{pgxOperationQuery, semconv.DBOperationName("GetUser")},
+			metricAttrs: []attribute.KeyValue{pgxOperationQuery, PGXStatusKey.String("CANCELED")},
+			status:      codes.Error,
+		},
+		{
+			name:        "deadline exceeded",
+			sql:         getUserSQL,
+			err:         context.DeadlineExceeded,
+			spanAttrs:   []attribute.KeyValue{pgxOperationQuery, semconv.DBOperationName("GetUser")},
+			metricAttrs: []attribute.KeyValue{pgxOperationQuery, PGXStatusKey.String("DEADLINE_EXCEEDED")},
+			status:      codes.Error,
+		},
+		{
 			name:        "no rows",
 			sql:         getUserSQL,
 			err:         pgx.ErrNoRows,
@@ -559,7 +575,7 @@ func (s *DBTracerSuite) TestPoolAcquireAndRelease() {
 	s.Require().Len(acquires, 2)
 	waits := s.histogramPoints("pgx.pool.trace.acquire.duration")
 	s.Require().Len(waits, 2)
-	for i, status := range []string{"OK", "UNKNOWN_ERROR"} {
+	for i, status := range []string{"DEADLINE_EXCEEDED", "OK"} {
 		statusAttr := PGXStatusKey.String(status)
 		s.Equal(int64(1), acquires[i].Value)
 		s.assertAttributes(concat(dbAttrs, []attribute.KeyValue{pgxPoolConnOperationAcquire, statusAttr}), acquires[i].Attributes)
