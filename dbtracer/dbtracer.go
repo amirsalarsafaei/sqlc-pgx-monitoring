@@ -234,6 +234,14 @@ func pgxStatusFromErr(err error) string {
 		return "OK"
 	}
 
+	if errors.Is(err, context.Canceled) {
+		return "CANCELED"
+	}
+
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "DEADLINE_EXCEEDED"
+	}
+
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		return pgErr.Severity
