@@ -63,7 +63,7 @@ func (dt *dbTracer) TracePrepareEnd(
 	logAttrs = append(logAttrs,
 		slog.String("statement_name", traceData.statementName),
 		slog.String("sql", traceData.sql),
-		slog.Duration("time", interval),
+		slog.Duration("duration", interval),
 		slog.Uint64("pid", uint64(extractConnectionID(conn))),
 	)
 

@@ -54,7 +54,7 @@ func (dt *dbTracer) TraceCopyFromEnd(ctx context.Context, conn *pgx.Conn, data p
 	logAttrs = append(logAttrs,
 		slog.Any("tableName", traceData.tableName),
 		slog.Any("columnNames", traceData.columnNames),
-		slog.Duration("time", interval),
+		slog.Duration("duration", interval),
 		slog.Uint64("pid", uint64(extractConnectionID(conn))),
 	)
 

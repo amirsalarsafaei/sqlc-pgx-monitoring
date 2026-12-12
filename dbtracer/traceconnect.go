@@ -49,7 +49,7 @@ func (dt *dbTracer) TraceConnectEnd(ctx context.Context, data pgx.TraceConnectEn
 			slog.String("database", cfg.Database),
 		)
 	}
-	logAttrs = append(logAttrs, slog.Duration("time", interval))
+	logAttrs = append(logAttrs, slog.Duration("duration", interval))
 
 	dt.log(ctx, "database connect", data.Err, logAttrs...)
 }
