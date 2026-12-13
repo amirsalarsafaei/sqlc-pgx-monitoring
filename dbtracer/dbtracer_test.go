@@ -1,13 +1,16 @@
 package dbtracer
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"sort"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -558,30 +561,39 @@ func (s *DBTracerSuite) TestCopyFrom() {
 	}
 }
 
-func (s *DBTracerSuite) TestPoolAcquireAndRelease() {
-	ctx := s.tracer.TraceAcquireStart(s.ctx, nil, pgxpool.TraceAcquireStartData{})
-	s.tracer.TraceAcquireEnd(ctx, nil, pgxpool.TraceAcquireEndData{})
-	ctx = s.tracer.TraceAcquireStart(s.ctx, nil, pgxpool.TraceAcquireStartData{})
-	s.tracer.TraceAcquireEnd(ctx, nil, pgxpool.TraceAcquireEndData{Err: context.DeadlineExceeded})
-	s.tracer.TraceRelease(nil, pgxpool.TraceReleaseData{})
+func (s *DBTracerSuite) TestPoolAcquire() {
+	for _, tt := range []struct {
+		name     string
+		err      error
+		status   string
+		spanCode codes.Code
+	}{
+		{"success", nil, "OK", codes.Ok},
+		{"context deadline", fmt.Errorf("acquire: %w", context.DeadlineExceeded), "DEADLINE_EXCEEDED", codes.Error},
+	} {
+		s.Run(tt.name, func() {
+			s.SetupTest()
+			ctx := s.tracer.TraceAcquireStart(s.ctx, nil, pgxpool.TraceAcquireStartData{})
+			s.tracer.TraceAcquireEnd(ctx, nil, pgxpool.TraceAcquireEndData{Err: tt.err})
 
-	spans := s.spansNamed("pgxpool.acquire")
-	s.Require().Len(spans, 2)
-	s.Equal(codes.Ok, spans[0].Status().Code)
-	s.Equal(codes.Error, spans[1].Status().Code)
-	s.assertAttributes(concat(dbAttrs, []attribute.KeyValue{pgxPoolConnOperationAcquire}), attribute.NewSet(spans[0].Attributes()...))
+			spans := s.spansNamed("pgxpool.acquire")
+			s.Require().Len(spans, 1)
+			s.Equal(tt.spanCode, spans[0].Status().Code)
+			s.assertAttributes(concat(dbAttrs, []attribute.KeyValue{pgxPoolConnOperationAcquire}), attribute.NewSet(spans[0].Attributes()...))
 
-	acquires := s.counterPoints("pgx.pool.trace.acquire.count")
-	s.Require().Len(acquires, 2)
-	waits := s.histogramPoints("pgx.pool.trace.acquire.duration")
-	s.Require().Len(waits, 2)
-	for i, status := range []string{"DEADLINE_EXCEEDED", "OK"} {
-		statusAttr := PGXStatusKey.String(status)
-		s.Equal(int64(1), acquires[i].Value)
-		s.assertAttributes(concat(dbAttrs, []attribute.KeyValue{pgxPoolConnOperationAcquire, statusAttr}), acquires[i].Attributes)
-		s.Equal(uint64(1), waits[i].Count)
-		s.assertAttributes(concat(dbAttrs, []attribute.KeyValue{statusAttr}), waits[i].Attributes)
+			status := PGXStatusKey.String(tt.status)
+			acquire := s.requireCounterPoint("pgx.pool.trace.acquire.count")
+			s.Equal(int64(1), acquire.Value)
+			s.assertAttributes(concat(dbAttrs, []attribute.KeyValue{pgxPoolConnOperationAcquire, status}), acquire.Attributes)
+			wait := s.requireHistogramPoint("pgx.pool.trace.acquire.duration")
+			s.Equal(uint64(1), wait.Count)
+			s.assertAttributes(concat(dbAttrs, []attribute.KeyValue{status}), wait.Attributes)
+		})
 	}
+}
+
+func (s *DBTracerSuite) TestPoolRelease() {
+	s.tracer.TraceRelease(nil, pgxpool.TraceReleaseData{})
 
 	releases := s.requireCounterPoint("pgx.pool.trace.release.count")
 	s.Equal(int64(1), releases.Value)
@@ -719,39 +731,78 @@ func (s *DBTracerSuite) TestShouldLog() {
 	}
 }
 
-func (s *DBTracerSuite) TestLogArgs() {
-	args := []any{"héllo", []byte{0xde, 0xad, 0xbe, 0xef}, []byte{0x01}, 42, nil}
-
-	tests := []struct {
-		name string
-		opts []Option
-		want any
-	}{
-		{
-			name: "truncated on rune boundary",
-			opts: []Option{WithLogArgsLenLimit(2)},
-			want: []any{"hé (truncated 3 bytes)", "dead (truncated 2 bytes)", "01", 42, nil},
-		},
-		{
-			name: "non-positive limit uses default",
-			opts: []Option{WithLogArgsLenLimit(-1)},
-			want: []any{"héllo", "deadbeef", "01", 42, nil},
-		},
-		{
-			name: "disabled",
-			opts: []Option{WithLogArgs(false)},
-			want: []any(nil),
-		},
+func (s *DBTracerSuite) TestQueryLogTimestampAndDuration() {
+	var output bytes.Buffer
+	tracer := s.newTracer(WithLogger(slog.New(slog.NewJSONHandler(&output, nil))))
+	s.query(tracer, getUserSQL, nil)
+	var record struct {
+		Time     time.Time      `json:"time"`
+		Duration *time.Duration `json:"duration"`
 	}
+	s.Require().NoError(json.Unmarshal(output.Bytes(), &record))
+	s.False(record.Time.IsZero())
+	s.NotNil(record.Duration)
+}
 
-	for _, tt := range tests {
+func (s *DBTracerSuite) TestQueryArgumentLogging() {
+	const email = "example@example.invalid"
+	for _, tt := range []struct {
+		name     string
+		opts     []Option
+		wantArgs bool
+	}{
+		{name: "default"},
+		{name: "length limit is not consent", opts: []Option{WithLogArgsLenLimit(64)}},
+		{name: "explicit opt-in", opts: []Option{WithLogArgs(true)}, wantArgs: true},
+	} {
+		s.Run(tt.name, func() {
+			var output bytes.Buffer
+			tracer := s.newTracer(append(tt.opts, WithLogger(slog.New(slog.NewJSONHandler(&output, nil))))...)
+			args := []any{email}
+			ctx := tracer.TraceQueryStart(s.ctx, nil, pgx.TraceQueryStartData{SQL: getUserSQL, Args: args})
+			tracer.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{Err: errConnClosed})
+			batch := &pgx.Batch{}
+			batch.Queue(insertUserSQL, args...)
+			ctx = tracer.TraceBatchStart(s.ctx, nil, pgx.TraceBatchStartData{Batch: batch})
+			tracer.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{SQL: insertUserSQL, Args: args})
+			tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
+
+			if !tt.wantArgs {
+				s.NotContains(output.String(), email)
+			}
+			logs := json.NewDecoder(&output)
+			for _, msg := range []string{"query", "batch query"} {
+				var record map[string]any
+				s.Require().NoError(logs.Decode(&record))
+				s.Require().Equal(msg, record["msg"])
+				if tt.wantArgs {
+					s.Equal(args, record["args"])
+				} else {
+					s.NotContains(record, "args")
+				}
+			}
+		})
+	}
+}
+
+func (s *DBTracerSuite) TestLogArgsLengthLimit() {
+	long := strings.Repeat("x", 65)
+	for _, tt := range []struct {
+		name       string
+		limit      int
+		args, want []any
+	}{
+		{name: "preserve complete UTF-8 and hex encode bytes", limit: 2,
+			args: []any{"héllo", []byte{0xde, 0xad, 0xbe, 0xef}, []byte{1}, 42, nil},
+			want: []any{"hé (truncated 3 bytes)", "dead (truncated 2 bytes)", "01", 42, nil}},
+		{name: "non-positive limit falls back to 64 bytes", limit: -1,
+			args: []any{long}, want: []any{long[:64] + " (truncated 1 bytes)"}},
+	} {
 		s.Run(tt.name, func() {
 			s.SetupTest()
-			tracer := s.newTracer(tt.opts...)
-
-			ctx := tracer.TraceQueryStart(s.ctx, nil, pgx.TraceQueryStartData{SQL: getUserSQL, Args: args})
+			tracer := s.newTracer(WithLogArgs(true), WithLogArgsLenLimit(tt.limit))
+			ctx := tracer.TraceQueryStart(s.ctx, nil, pgx.TraceQueryStartData{SQL: getUserSQL, Args: tt.args})
 			tracer.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{})
-
 			s.Equal(tt.want, logAttr(s.logs.requireOne(s.T()), "args"))
 		})
 	}
@@ -894,18 +945,11 @@ func (s *DBTracerSuite) requireMetric(name string) metricdata.Metrics {
 func (s *DBTracerSuite) histogramPoints(name string) []metricdata.HistogramDataPoint[float64] {
 	for _, m := range s.collect() {
 		if hist, ok := m.Data.(metricdata.Histogram[float64]); ok && m.Name == name {
-			points := hist.DataPoints
-			sort.Slice(points, func(i, j int) bool { return statusOf(points[i].Attributes) < statusOf(points[j].Attributes) })
-			return points
+			return hist.DataPoints
 		}
 	}
 
 	return nil
-}
-
-func statusOf(attrs attribute.Set) string {
-	v, _ := attrs.Value(PGXStatusKey)
-	return v.AsString()
 }
 
 func (s *DBTracerSuite) requireHistogramPoint(name string) metricdata.HistogramDataPoint[float64] {
@@ -917,24 +961,12 @@ func (s *DBTracerSuite) requireHistogramPoint(name string) metricdata.HistogramD
 	return points[0]
 }
 
-func (s *DBTracerSuite) counterPoints(name string) []metricdata.DataPoint[int64] {
-	s.T().Helper()
-
-	sum, ok := s.requireMetric(name).Data.(metricdata.Sum[int64])
-	s.Require().True(ok, "%q is not an int64 sum", name)
-	points := sum.DataPoints
-	sort.Slice(points, func(i, j int) bool { return statusOf(points[i].Attributes) < statusOf(points[j].Attributes) })
-
-	return points
-}
-
 func (s *DBTracerSuite) requireCounterPoint(name string) metricdata.DataPoint[int64] {
 	s.T().Helper()
-
-	points := s.counterPoints(name)
-	s.Require().Len(points, 1, "points of %q", name)
-
-	return points[0]
+	sum, ok := s.requireMetric(name).Data.(metricdata.Sum[int64])
+	s.Require().True(ok, "%q is not an int64 sum", name)
+	s.Require().Len(sum.DataPoints, 1, "points of %q", name)
+	return sum.DataPoints[0]
 }
 
 func (s *DBTracerSuite) assertAttributes(expected []attribute.KeyValue, actual attribute.Set) {

@@ -74,6 +74,9 @@ func WithLogArgs(enabled bool) Option {
 }
 
 func WithLogArgsLenLimit(limit int) Option {
+	if limit <= 0 {
+		limit = defaultLogArgsLenLimit
+	}
 	return func(oc *optionCtx) {
 		oc.logArgsLenLimit = limit
 	}

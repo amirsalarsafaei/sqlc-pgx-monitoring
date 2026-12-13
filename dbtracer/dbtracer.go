@@ -2,12 +2,10 @@ package dbtracer
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -69,7 +67,6 @@ func NewDBTracer(
 		},
 		meterProvider:   otel.GetMeterProvider(),
 		traceProvider:   otel.GetTracerProvider(),
-		logArgs:         true,
 		logArgsLenLimit: defaultLogArgsLenLimit,
 		latencyHistogramConfig: latencyHistogramConfig{
 			description:      semconv.DBClientOperationDurationDescription,
@@ -202,20 +199,10 @@ func endSpan(span trace.Span, err error) {
 	}
 }
 
-func (dt *dbTracer) log(ctx context.Context, msg string, err error, attrs ...slog.Attr) {
-	level := slog.LevelInfo
-	if err != nil {
-		level = slog.LevelError
-		attrs = append(attrs, slog.String("error", err.Error()))
-	}
-
-	dt.logger.LogAttrs(ctx, level, msg, attrs...)
-}
-
 func (dt *dbTracer) recordDBOperationHistogramMetric(ctx context.Context,
 	pgxOperation string, qMD *queryMetadata, duration time.Duration, err error) {
 	attrs := []attribute.KeyValue{
-		PGXStatusKey.String(pgxStatusFromErr(err)),
+		PGXStatusKey.String(pgxMetricStatus(err)),
 		PGXOperationTypeKey.String(pgxOperation),
 	}
 
@@ -229,7 +216,7 @@ func (dt *dbTracer) recordDBOperationHistogramMetric(ctx context.Context,
 		metric.WithAttributes(attrs...))
 }
 
-func pgxStatusFromErr(err error) string {
+func pgxMetricStatus(err error) string {
 	if err == nil {
 		return "OK"
 	}
@@ -248,44 +235,6 @@ func pgxStatusFromErr(err error) string {
 	}
 
 	return "UNKNOWN_ERROR"
-}
-
-func (dt *dbTracer) logQueryArgs(args []any) []any {
-	if !dt.logArgs {
-		return nil
-	}
-
-	limit := dt.logArgsLenLimit
-	if limit <= 0 {
-		limit = defaultLogArgsLenLimit
-	}
-
-	logArgs := make([]any, 0, len(args))
-	for _, a := range args {
-		switch v := a.(type) {
-		case []byte:
-			if len(v) <= limit {
-				a = hex.EncodeToString(v)
-			} else {
-				a = fmt.Sprintf("%x (truncated %d bytes)", v[:limit], len(v)-limit)
-			}
-		case string:
-			if len(v) > limit {
-				var l int
-				for w := 0; l < limit; l += w {
-					_, w = utf8.DecodeRuneInString(v[l:])
-				}
-
-				if len(v) > l {
-					a = fmt.Sprintf("%s (truncated %d bytes)", v[:l], len(v)-l)
-				}
-			}
-		}
-
-		logArgs = append(logArgs, a)
-	}
-
-	return logArgs
 }
 
 func (dt *dbTracer) spanName(operationName string, qMD *queryMetadata) string {

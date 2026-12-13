@@ -29,13 +29,16 @@ func (dt *dbTracer) TraceQueryStart(
 	ctx, span := dt.startSpan(ctx, dt.spanName("postgresql.query", qMD),
 		append(dt.queryAttributes(qMD, data.SQL), pgxOperationQuery)...)
 
-	return context.WithValue(ctx, dbTracerQueryCtxKey, &traceQueryData{
+	traceData := &traceQueryData{
 		span:      span,
 		startTime: time.Now(),
 		sql:       data.SQL,
-		args:      data.Args,
 		qMD:       qMD,
-	})
+	}
+	if dt.logArgs {
+		traceData.args = data.Args
+	}
+	return context.WithValue(ctx, dbTracerQueryCtxKey, traceData)
 }
 
 func (dt *dbTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
@@ -64,10 +67,10 @@ func (dt *dbTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.
 	}
 	logAttrs = append(logAttrs,
 		slog.String("sql", traceData.sql),
-		slog.Any("args", dt.logQueryArgs(traceData.args)),
-		slog.Duration("time", interval),
+		slog.Duration("duration", interval),
 		slog.Uint64("pid", uint64(extractConnectionID(conn))),
 	)
 
+	logAttrs = dt.appendQueryArgs(logAttrs, traceData.args)
 	dt.log(ctx, "query", data.Err, logAttrs...)
 }

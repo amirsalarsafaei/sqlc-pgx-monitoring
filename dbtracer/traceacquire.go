@@ -33,7 +33,7 @@ func (dt *dbTracer) TraceAcquireEnd(ctx context.Context, _ *pgxpool.Pool, data p
 	}
 
 	interval := time.Since(traceData.startTime)
-	status := PGXStatusKey.String(pgxStatusFromErr(data.Err))
+	status := PGXStatusKey.String(pgxMetricStatus(data.Err))
 	dt.connAcquireCounter.Add(ctx, 1,
 		metric.WithAttributes(dt.infoAttrs...),
 		metric.WithAttributes(pgxPoolConnOperationAcquire, status))

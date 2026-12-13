@@ -79,10 +79,10 @@ func (dt *dbTracer) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data pg
 	}
 	logAttrs = append(logAttrs,
 		slog.String("sql", data.SQL),
-		slog.Any("args", dt.logQueryArgs(data.Args)),
 		slog.Uint64("pid", uint64(extractConnectionID(conn))),
 	)
 
+	logAttrs = dt.appendQueryArgs(logAttrs, data.Args)
 	dt.log(ctx, "batch query", data.Err, logAttrs...)
 }
 
@@ -116,7 +116,7 @@ func (dt *dbTracer) TraceBatchEnd(ctx context.Context, conn *pgx.Conn, data pgx.
 	}
 
 	dt.log(ctx, "batch end", data.Err,
-		slog.Duration("interval", interval),
+		slog.Duration("duration", interval),
 		slog.Uint64("pid", uint64(extractConnectionID(conn))),
 	)
 }
