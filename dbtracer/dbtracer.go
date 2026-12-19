@@ -146,7 +146,6 @@ type ctxKey int
 const (
 	_ ctxKey = iota
 	dbTracerQueryCtxKey
-	dbTracerBatchCtxKey
 	dbTracerCopyFromCtxKey
 	dbTracerConnectCtxKey
 	dbTracerPrepareCtxKey
