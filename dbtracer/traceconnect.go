@@ -20,7 +20,7 @@ var pgxOperationConnect = PGXOperationTypeKey.String("connect")
 func (dt *dbTracer) TraceConnectStart(ctx context.Context, data pgx.TraceConnectStartData) context.Context {
 	ctx, span := dt.startSpan(ctx, "postgresql.connect", pgxOperationConnect)
 
-	return context.WithValue(ctx, dbTracerConnectCtxKey, &traceConnectData{
+	return context.WithValue(ctx, connectCtxKey{dt}, &traceConnectData{
 		span:       span,
 		startTime:  time.Now(),
 		connConfig: data.ConnConfig,
@@ -28,7 +28,7 @@ func (dt *dbTracer) TraceConnectStart(ctx context.Context, data pgx.TraceConnect
 }
 
 func (dt *dbTracer) TraceConnectEnd(ctx context.Context, data pgx.TraceConnectEndData) {
-	traceData, ok := ctx.Value(dbTracerConnectCtxKey).(*traceConnectData)
+	traceData, ok := ctx.Value(connectCtxKey{dt}).(*traceConnectData)
 	if !ok || traceData == nil {
 		return
 	}

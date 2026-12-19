@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/multitracer"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/suite"
@@ -336,17 +337,44 @@ func (s *DBTracerSuite) TestBatch() {
 	}), point.Attributes)
 }
 
+func (s *DBTracerSuite) TestMixedBatchDoesNotAttributeFailureToFirstQuery() {
+	for _, tt := range []struct {
+		name, firstSQL, firstSpan string
+	}{
+		{"different sqlc queries", getUserSQL, "postgresql.batch.query GetUser"},
+		{"raw SQL first", rawSQL, "postgresql.batch.query"},
+	} {
+		s.Run(tt.name, func() {
+			s.SetupTest()
+			tracer := s.newTracer(WithIncludeSpanNameSuffix(true))
+			ctx := tracer.TraceBatchStart(s.ctx, nil, pgx.TraceBatchStartData{Batch: batchOf(tt.firstSQL, insertUserSQL)})
+			tracer.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{SQL: tt.firstSQL})
+			tracer.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{SQL: insertUserSQL, Err: errUniqueViolation})
+			tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{Err: errUniqueViolation})
+
+			s.Equal(codes.Ok, s.requireSpan(tt.firstSpan).Status().Code)
+			s.Equal(codes.Error, s.requireSpan("postgresql.batch.query InsertUser").Status().Code)
+			batch := s.requireSpan("postgresql.batch")
+			s.assertAttributes(concat(dbAttrs, []attribute.KeyValue{
+				pgxOperationBatch, DBStatusCodeKey.String("23505"),
+			}), attribute.NewSet(batch.Attributes()...))
+			point := s.requireHistogramPoint(semconv.DBClientOperationDurationName)
+			s.assertAttributes(concat(dbAttrs, []attribute.KeyValue{pgxOperationBatch, PGXStatusKey.String("ERROR")}), point.Attributes)
+		})
+	}
+}
+
 // pgx reports no further queued query once one fails, and none when sending the batch fails.
 func (s *DBTracerSuite) TestBatchEndEndsUnreportedQuerySpans() {
 	tests := []struct {
-		name       string
-		reported   []error
-		endErr     error
-		pendingErr error
+		name     string
+		reported []error
+		endErr   error
 	}{
-		{name: "first query fails", reported: []error{errUniqueViolation}, endErr: errUniqueViolation, pendingErr: errUniqueViolation},
-		{name: "send fails", endErr: errConnClosed, pendingErr: errConnClosed},
-		{name: "batch ends without error", reported: []error{nil}, pendingErr: errBatchQueryNotExecuted},
+		{name: "first query fails", reported: []error{errUniqueViolation}, endErr: errUniqueViolation},
+		{name: "send fails", endErr: errConnClosed},
+		{name: "callback fails", reported: []error{nil}, endErr: errors.New("callback failed")},
+		{name: "batch ends without error", reported: []error{nil}},
 	}
 
 	for _, tt := range tests {
@@ -364,8 +392,11 @@ func (s *DBTracerSuite) TestBatchEndEndsUnreportedQuerySpans() {
 			querySpans := s.spansNamed("postgresql.batch.query")
 			s.Require().Len(querySpans, 3)
 			for _, span := range querySpans[len(tt.reported):] {
-				s.Equal(codes.Error, span.Status().Code)
-				s.Equal(tt.pendingErr.Error(), span.Status().Description)
+				s.Equal(codes.Unset, span.Status().Code)
+				attrs := attribute.NewSet(span.Attributes()...)
+				s.False(attrs.HasValue(DBStatusCodeKey))
+				s.Require().Len(span.Events(), 1)
+				s.Equal("batch query result not reported", span.Events()[0].Name)
 			}
 			s.Len(s.spansNamed("postgresql.batch"), 1)
 		})
@@ -381,6 +412,46 @@ func (s *DBTracerSuite) TestBatchEndRecordsOnce() {
 	s.Len(s.spansNamed("postgresql.batch"), 1)
 	s.Equal(uint64(1), s.requireHistogramPoint(semconv.DBClientOperationDurationName).Count)
 	s.Equal([]string{"batch end"}, s.logs.messages())
+}
+
+func (s *DBTracerSuite) TestMultiTracerEndsEachTracersSpans() {
+	other := &DBTracerSuite{}
+	other.SetT(s.T())
+	other.SetupTest()
+	tracer := multitracer.New(s.tracer, other.tracer)
+
+	s.query(tracer, getUserSQL, nil)
+	ctx := tracer.TracePrepareStart(s.ctx, nil, pgx.TracePrepareStartData{SQL: getUserSQL})
+	tracer.TracePrepareEnd(ctx, nil, pgx.TracePrepareEndData{})
+	ctx = tracer.TraceCopyFromStart(s.ctx, nil, pgx.TraceCopyFromStartData{TableName: pgx.Identifier{"users"}})
+	tracer.TraceCopyFromEnd(ctx, nil, pgx.TraceCopyFromEndData{})
+	ctx = tracer.TraceConnectStart(s.ctx, pgx.TraceConnectStartData{ConnConfig: &pgx.ConnConfig{}})
+	tracer.TraceConnectEnd(ctx, pgx.TraceConnectEndData{})
+	ctx = tracer.TraceAcquireStart(s.ctx, nil, pgxpool.TraceAcquireStartData{})
+	tracer.TraceAcquireEnd(ctx, nil, pgxpool.TraceAcquireEndData{})
+
+	for _, recorder := range []*DBTracerSuite{s, other} {
+		s.ElementsMatch([]string{
+			"postgresql.query", "postgresql.prepare", "postgresql.copy_from", "postgresql.connect", "pgxpool.acquire",
+		}, spanNames(recorder.spans.Ended()))
+	}
+}
+
+func (s *DBTracerSuite) TestBatchStateIsPerTracer() {
+	other := &DBTracerSuite{}
+	other.SetT(s.T())
+	other.SetupTest()
+	tracer := multitracer.New(s.tracer, other.tracer)
+	ctx := tracer.TraceBatchStart(s.ctx, nil, pgx.TraceBatchStartData{Batch: batchOf(insertUserSQL)})
+	tracer.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{SQL: insertUserSQL})
+	tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
+	tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
+
+	for _, recorder := range []*DBTracerSuite{s, other} {
+		s.Len(recorder.spans.Ended(), 2)
+		s.Equal([]string{"batch query", "batch end"}, recorder.logs.messages())
+		s.Equal(uint64(1), recorder.requireHistogramPoint(semconv.DBClientOperationDurationName).Count)
+	}
 }
 
 func (s *DBTracerSuite) TestBatchIgnoresQueriesBeyondQueue() {

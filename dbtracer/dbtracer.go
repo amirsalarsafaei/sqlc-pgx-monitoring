@@ -141,16 +141,15 @@ func NewDBTracer(
 	}, nil
 }
 
-type ctxKey int
-
-const (
-	_ ctxKey = iota
-	dbTracerQueryCtxKey
-	dbTracerBatchCtxKey
-	dbTracerCopyFromCtxKey
-	dbTracerConnectCtxKey
-	dbTracerPrepareCtxKey
-	dbTracerAcquireCtxKey
+// pgx multitracer passes the final context to every end hook. The key type
+// identifies the operation and the pointer identifies the tracer that started it.
+type (
+	queryCtxKey    struct{ tracer *dbTracer }
+	batchCtxKey    struct{ tracer *dbTracer }
+	copyFromCtxKey struct{ tracer *dbTracer }
+	connectCtxKey  struct{ tracer *dbTracer }
+	prepareCtxKey  struct{ tracer *dbTracer }
+	acquireCtxKey  struct{ tracer *dbTracer }
 )
 
 func (dt *dbTracer) startSpan(ctx context.Context, name string, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
