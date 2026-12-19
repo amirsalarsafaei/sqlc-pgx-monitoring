@@ -25,7 +25,7 @@ func (dt *dbTracer) TraceCopyFromStart(ctx context.Context, _ *pgx.Conn, data pg
 		semconv.DBCollectionName(data.TableName.Sanitize()),
 	)
 
-	return context.WithValue(ctx, dbTracerCopyFromCtxKey, &traceCopyFromData{
+	return context.WithValue(ctx, copyFromCtxKey{dt}, &traceCopyFromData{
 		span:        span,
 		startTime:   time.Now(),
 		tableName:   data.TableName,
@@ -34,7 +34,7 @@ func (dt *dbTracer) TraceCopyFromStart(ctx context.Context, _ *pgx.Conn, data pg
 }
 
 func (dt *dbTracer) TraceCopyFromEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceCopyFromEndData) {
-	traceData, ok := ctx.Value(dbTracerCopyFromCtxKey).(*traceCopyFromData)
+	traceData, ok := ctx.Value(copyFromCtxKey{dt}).(*traceCopyFromData)
 	if !ok || traceData == nil {
 		return
 	}

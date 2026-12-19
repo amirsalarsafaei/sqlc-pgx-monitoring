@@ -414,6 +414,29 @@ func (s *DBTracerSuite) TestBatchEndRecordsOnce() {
 	s.Equal([]string{"batch end"}, s.logs.messages())
 }
 
+func (s *DBTracerSuite) TestMultiTracerEndsEachTracersSpans() {
+	other := &DBTracerSuite{}
+	other.SetT(s.T())
+	other.SetupTest()
+	tracer := multitracer.New(s.tracer, other.tracer)
+
+	s.query(tracer, getUserSQL, nil)
+	ctx := tracer.TracePrepareStart(s.ctx, nil, pgx.TracePrepareStartData{SQL: getUserSQL})
+	tracer.TracePrepareEnd(ctx, nil, pgx.TracePrepareEndData{})
+	ctx = tracer.TraceCopyFromStart(s.ctx, nil, pgx.TraceCopyFromStartData{TableName: pgx.Identifier{"users"}})
+	tracer.TraceCopyFromEnd(ctx, nil, pgx.TraceCopyFromEndData{})
+	ctx = tracer.TraceConnectStart(s.ctx, pgx.TraceConnectStartData{ConnConfig: &pgx.ConnConfig{}})
+	tracer.TraceConnectEnd(ctx, pgx.TraceConnectEndData{})
+	ctx = tracer.TraceAcquireStart(s.ctx, nil, pgxpool.TraceAcquireStartData{})
+	tracer.TraceAcquireEnd(ctx, nil, pgxpool.TraceAcquireEndData{})
+
+	for _, recorder := range []*DBTracerSuite{s, other} {
+		s.ElementsMatch([]string{
+			"postgresql.query", "postgresql.prepare", "postgresql.copy_from", "postgresql.connect", "pgxpool.acquire",
+		}, spanNames(recorder.spans.Ended()))
+	}
+}
+
 func (s *DBTracerSuite) TestBatchStateIsPerTracer() {
 	other := &DBTracerSuite{}
 	other.SetT(s.T())

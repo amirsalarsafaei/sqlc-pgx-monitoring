@@ -38,11 +38,11 @@ func (dt *dbTracer) TraceQueryStart(
 	if dt.logArgs {
 		traceData.args = data.Args
 	}
-	return context.WithValue(ctx, dbTracerQueryCtxKey, traceData)
+	return context.WithValue(ctx, queryCtxKey{dt}, traceData)
 }
 
 func (dt *dbTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
-	traceData, ok := ctx.Value(dbTracerQueryCtxKey).(*traceQueryData)
+	traceData, ok := ctx.Value(queryCtxKey{dt}).(*traceQueryData)
 	if !ok || traceData == nil {
 		return
 	}

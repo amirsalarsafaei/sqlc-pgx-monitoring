@@ -9,9 +9,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// pgx multitracer passes the same context to every tracer at batch end.
-type batchCtxKey struct{ tracer *dbTracer }
-
 type traceBatchData struct {
 	span       trace.Span
 	startTime  time.Time

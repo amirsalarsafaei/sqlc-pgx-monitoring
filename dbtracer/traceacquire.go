@@ -20,14 +20,14 @@ type traceAcquireData struct {
 func (dt *dbTracer) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
 	ctx, span := dt.startSpan(ctx, "pgxpool.acquire", pgxPoolConnOperationAcquire)
 
-	return context.WithValue(ctx, dbTracerAcquireCtxKey, &traceAcquireData{
+	return context.WithValue(ctx, acquireCtxKey{dt}, &traceAcquireData{
 		span:      span,
 		startTime: time.Now(),
 	})
 }
 
 func (dt *dbTracer) TraceAcquireEnd(ctx context.Context, _ *pgxpool.Pool, data pgxpool.TraceAcquireEndData) {
-	traceData, ok := ctx.Value(dbTracerAcquireCtxKey).(*traceAcquireData)
+	traceData, ok := ctx.Value(acquireCtxKey{dt}).(*traceAcquireData)
 	if !ok || traceData == nil {
 		return
 	}

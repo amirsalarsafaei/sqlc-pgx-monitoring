@@ -29,7 +29,7 @@ func (dt *dbTracer) TracePrepareStart(
 	ctx, span := dt.startSpan(ctx, dt.spanName("postgresql.prepare", qMD),
 		append(dt.queryAttributes(qMD, data.SQL), pgxOperationPrepare, PGXPrepareStmtNameKey.String(data.Name))...)
 
-	return context.WithValue(ctx, dbTracerPrepareCtxKey, &tracePrepareData{
+	return context.WithValue(ctx, prepareCtxKey{dt}, &tracePrepareData{
 		span:          span,
 		startTime:     time.Now(),
 		statementName: data.Name,
@@ -43,7 +43,7 @@ func (dt *dbTracer) TracePrepareEnd(
 	conn *pgx.Conn,
 	data pgx.TracePrepareEndData,
 ) {
-	traceData, ok := ctx.Value(dbTracerPrepareCtxKey).(*tracePrepareData)
+	traceData, ok := ctx.Value(prepareCtxKey{dt}).(*tracePrepareData)
 	if !ok || traceData == nil {
 		return
 	}
