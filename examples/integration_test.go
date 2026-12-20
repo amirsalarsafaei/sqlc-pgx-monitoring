@@ -101,6 +101,7 @@ func (s *IntegrationSuite) TearDownSuite() {
 }
 
 func (s *IntegrationSuite) SetupTest() {
+	s.T().Setenv("OTEL_SEMCONV_STABILITY_OPT_IN", "")
 	_, err := s.admin.Exec(s.ctx, "TRUNCATE comments, posts, users RESTART IDENTITY CASCADE")
 	s.Require().NoError(err)
 
@@ -173,6 +174,52 @@ func (s *IntegrationSuite) TestQueryWithoutSQLCHeader() {
 	span := s.requireSpan("postgresql.query")
 	s.NotContains(attrs(span), dbtracer.SQLCQueryNameKey)
 	s.Equal(uint64(1), s.durationPoint("query", "", "OK").Count)
+}
+
+func (s *IntegrationSuite) TestTransactionSpanNames() {
+	w := workload{pool: s.pool, queries: s.queries}
+	s.Require().NoError(w.crud(s.ctx))
+
+	begin := s.requireSpan("postgresql.query BEGIN")
+	s.Equal("BEGIN", attrs(begin)[semconv.DBOperationNameKey].AsString())
+	s.requireSpan("postgresql.query CreateUser")
+	commit := s.requireSpan("postgresql.query COMMIT")
+	s.Equal("COMMIT", attrs(commit)[semconv.DBOperationNameKey].AsString())
+	s.Empty(s.spansNamed("postgresql.query"))
+	s.Equal(uint64(2), s.durationPoint("query", "", "OK").Count)
+
+	err := pgx.BeginFunc(s.ctx, s.pool, func(pgx.Tx) error { return pgx.ErrNoRows })
+	s.Require().ErrorIs(err, pgx.ErrNoRows)
+	rollback := s.requireSpan("postgresql.query ROLLBACK")
+	s.Equal("ROLLBACK", attrs(rollback)[semconv.DBOperationNameKey].AsString())
+	s.NotContains(attrs(rollback), dbtracer.SQLCQueryNameKey)
+	s.Equal(uint64(4), s.durationPoint("query", "", "OK").Count)
+}
+
+func (s *IntegrationSuite) TestStableDatabaseConventions() {
+	s.checkDatabaseConventions("database", "CreateUser", "PREPARE CreateUser")
+}
+
+func (s *IntegrationSuite) TestDualDatabaseConventions() {
+	s.checkDatabaseConventions("database/dup", "postgresql.query CreateUser", "postgresql.prepare CreateUser")
+}
+
+func (s *IntegrationSuite) checkDatabaseConventions(mode, queryName, prepareName string) {
+	s.T().Helper()
+	s.T().Setenv("OTEL_SEMCONV_STABILITY_OPT_IN", mode)
+	pool, err := db.NewPool(s.ctx, s.dbConfig.ConnString(), s.newTracer())
+	s.Require().NoError(err)
+	defer pool.Close()
+	_, err = s.queries.CreateUser(s.ctx, pool, "alice", "alice@example.com")
+	s.Require().NoError(err)
+
+	query := s.requireSpan(queryName)
+	s.Equal(query.SpanContext().SpanID(), s.requireSpan(prepareName).Parent().SpanID())
+	s.Equal("postgresql", attrs(query)["db.system.name"].AsString())
+	s.Equal("CreateUser", attrs(query)["db.query.summary"].AsString())
+	point := s.durationPoint("query", "CreateUser", "OK")
+	s.Equal(uint64(1), point.Count)
+	s.Equal(mode == "database/dup", point.Attributes.HasValue("db.system"))
 }
 
 func (s *IntegrationSuite) TestUniqueViolation() {

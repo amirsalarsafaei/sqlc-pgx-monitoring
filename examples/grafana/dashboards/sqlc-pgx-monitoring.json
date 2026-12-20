@@ -1567,7 +1567,7 @@
             "uid": "tempo"
           },
           "queryType": "traceql",
-          "query": "{resource.service.name=\"$service\" && span.db.system=\"postgresql\" && status=error} | select(name, span.db.response.status_code, statusMessage)",
+          "query": "{resource.service.name=\"$service\" && (span.db.system=\"postgresql\" || span.db.system.name=\"postgresql\") && status=error} | select(name, span.db.response.status_code, statusMessage)",
           "limit": 20,
           "tableType": "spans",
           "spss": 10,

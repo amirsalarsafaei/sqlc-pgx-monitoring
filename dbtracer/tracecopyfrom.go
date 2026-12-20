@@ -6,11 +6,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
 type traceCopyFromData struct {
+	op          dbOperation
 	span        trace.Span
 	columnNames []string
 	startTime   time.Time
@@ -20,12 +20,14 @@ type traceCopyFromData struct {
 var pgxOperationCopyFrom = PGXOperationTypeKey.String("copy_from")
 
 func (dt *dbTracer) TraceCopyFromStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceCopyFromStartData) context.Context {
-	ctx, span := dt.startSpan(ctx, "postgresql.copy_from",
-		pgxOperationCopyFrom,
-		semconv.DBCollectionName(data.TableName.Sanitize()),
-	)
+	op := dbOperation{name: "COPY", collection: data.TableName.Sanitize()}
+	if dt.mode != legacyDB {
+		op.summary = "COPY " + op.collection
+	}
+	ctx, span := dt.startOperation(ctx, "postgresql.copy_from", op, pgxOperationCopyFrom)
 
 	return context.WithValue(ctx, copyFromCtxKey{dt}, &traceCopyFromData{
+		op:          op,
 		span:        span,
 		startTime:   time.Now(),
 		tableName:   data.TableName,
@@ -40,8 +42,8 @@ func (dt *dbTracer) TraceCopyFromEnd(ctx context.Context, conn *pgx.Conn, data p
 	}
 
 	interval := time.Since(traceData.startTime)
-	dt.recordDBOperationHistogramMetric(ctx, "copy_from", nil, interval, data.Err)
-	endSpan(traceData.span, data.Err)
+	dt.recordDBOperationHistogramMetric(ctx, "copy_from", traceData.op, interval, data.Err)
+	dt.endSpan(traceData.span, data.Err)
 
 	if !dt.shouldLog(data.Err) {
 		return

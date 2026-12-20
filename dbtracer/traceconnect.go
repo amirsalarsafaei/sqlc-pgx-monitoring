@@ -34,8 +34,8 @@ func (dt *dbTracer) TraceConnectEnd(ctx context.Context, data pgx.TraceConnectEn
 	}
 
 	interval := time.Since(traceData.startTime)
-	dt.recordDBOperationHistogramMetric(ctx, "connect", nil, interval, data.Err)
-	endSpan(traceData.span, data.Err)
+	dt.recordDBOperationHistogramMetric(ctx, "connect", dbOperation{}, interval, data.Err)
+	dt.endSpan(traceData.span, data.Err)
 
 	if !dt.shouldLog(data.Err) {
 		return

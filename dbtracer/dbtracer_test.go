@@ -78,6 +78,7 @@ func TestDBTracerSuite(t *testing.T) {
 }
 
 func (s *DBTracerSuite) SetupTest() {
+	s.T().Setenv("OTEL_SEMCONV_STABILITY_OPT_IN", "")
 	s.ctx = context.Background()
 	s.spans = tracetest.NewSpanRecorder()
 	s.tracerProvider = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(s.spans))
@@ -487,6 +488,40 @@ func (s *DBTracerSuite) TestSpanNameSuffix() {
 		"postgresql.batch.query InsertUser",
 		"postgresql.batch InsertUser",
 	}, spanNames(s.spans.Ended()))
+}
+
+func (s *DBTracerSuite) TestTransactionSpans() {
+	tests := []struct {
+		name, sql, command string
+	}{
+		{"begin", "begin", "BEGIN"},
+		{"commit", "commit", "COMMIT"},
+		{"rollback", "rollback", "ROLLBACK"},
+		{"mixed case and whitespace", "  CoMmIt;\n", "COMMIT"},
+		{"multiple statements", "begin; select 1", ""},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			s.SetupTest()
+			s.query(s.tracer, tt.sql, nil)
+			s.query(s.newTracer(WithIncludeSpanNameSuffix(true)), tt.sql, nil)
+
+			name := "postgresql.query"
+			attrs := concat(dbAttrs, []attribute.KeyValue{pgxOperationQuery})
+			if tt.command != "" {
+				name += " " + tt.command
+				attrs = append(attrs, semconv.DBOperationName(tt.command))
+			}
+			spans := s.spans.Ended()
+			s.Equal([]string{"postgresql.query", name}, spanNames(spans))
+			for _, span := range spans {
+				s.assertAttributes(attrs, attribute.NewSet(span.Attributes()...))
+			}
+			point := s.requireHistogramPoint(semconv.DBClientOperationDurationName)
+			s.Equal(uint64(2), point.Count)
+			s.assertAttributes(concat(dbAttrs, []attribute.KeyValue{pgxOperationQuery, PGXStatusKey.String("OK")}), point.Attributes)
+		})
+	}
 }
 
 func (s *DBTracerSuite) TestIncludeSQLText() {

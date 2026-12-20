@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel/attribute"
+	semconv "go.opentelemetry.io/otel/semconv/v1.34.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -13,7 +15,7 @@ type traceBatchData struct {
 	span       trace.Span
 	startTime  time.Time
 	querySpans []trace.Span
-	qMD        *queryMetadata
+	op         dbOperation
 	queryIndex int
 	ended      bool
 }
@@ -46,8 +48,20 @@ func (dt *dbTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, data pgx.T
 
 	batchQMD := batchQueryMetadata(queued)
 
-	ctx, span := dt.startSpan(ctx, dt.spanName("postgresql.batch", batchQMD),
-		append(sqlcAttributes(batchQMD), pgxOperationBatch)...)
+	op := dbOperation{query: batchQMD}
+	attrs := []attribute.KeyValue{pgxOperationBatch}
+	if dt.mode != legacyDB {
+		if len(queued) == 1 {
+			op = queryOperation(batchQMD, queued[0].SQL)
+		} else {
+			op.name, op.summary = "BATCH", "BATCH"
+			if batchQMD != nil {
+				op.summary += " " + batchQMD.name
+			}
+			attrs = append(attrs, semconv.DBOperationBatchSize(len(queued)))
+		}
+	}
+	ctx, span := dt.startOperation(ctx, "postgresql.batch", op, attrs...)
 
 	querySpans := make([]trace.Span, len(queued))
 	for i, q := range queued {
@@ -55,15 +69,15 @@ func (dt *dbTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, data pgx.T
 		if qMD == nil {
 			qMD = queryMetadataFromSQL(q.SQL)
 		}
-		_, querySpans[i] = dt.startSpan(ctx, dt.spanName("postgresql.batch.query", qMD),
-			append(dt.queryAttributes(qMD, q.SQL), pgxOperationBatchQuery)...)
+		_, querySpans[i] = dt.startOperation(ctx, "postgresql.batch.query", queryOperation(qMD, q.SQL),
+			dt.queryAttributes(q.SQL, pgxOperationBatchQuery)...)
 	}
 
 	return context.WithValue(ctx, batchCtxKey{dt}, &traceBatchData{
 		span:       span,
 		startTime:  time.Now(),
 		querySpans: querySpans,
-		qMD:        batchQMD,
+		op:         op,
 	})
 }
 
@@ -77,7 +91,7 @@ func (dt *dbTracer) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data pg
 		return
 	}
 
-	endSpan(traceData.querySpans[traceData.queryIndex], data.Err)
+	dt.endSpan(traceData.querySpans[traceData.queryIndex], data.Err)
 	traceData.queryIndex++
 
 	if !dt.shouldLog(data.Err) {
@@ -106,7 +120,7 @@ func (dt *dbTracer) TraceBatchEnd(ctx context.Context, conn *pgx.Conn, data pgx.
 	traceData.ended = true
 
 	interval := time.Since(traceData.startTime)
-	dt.recordDBOperationHistogramMetric(ctx, "batch", traceData.qMD, interval, data.Err)
+	dt.recordDBOperationHistogramMetric(ctx, "batch", traceData.op, interval, data.Err)
 
 	// pgx can stop reporting results after a query or callback error. The
 	// remaining statements may have executed, but their outcomes are unknown.
@@ -116,7 +130,7 @@ func (dt *dbTracer) TraceBatchEnd(ctx context.Context, conn *pgx.Conn, data pgx.
 	}
 	traceData.queryIndex = len(traceData.querySpans)
 
-	endSpan(traceData.span, data.Err)
+	dt.endSpan(traceData.span, data.Err)
 
 	if !dt.shouldLog(data.Err) {
 		return

@@ -3,6 +3,7 @@ package dbtracer
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -13,27 +14,38 @@ type traceQueryData struct {
 	span      trace.Span
 	args      []any
 	sql       string
-	qMD       *queryMetadata
+	op        dbOperation
 	startTime time.Time
 }
 
 var pgxOperationQuery = PGXOperationTypeKey.String("query")
+
+func transactionCommand(sql string) string {
+	sql = strings.TrimSpace(sql)
+	if stmt, ok := strings.CutSuffix(sql, ";"); ok {
+		sql = strings.TrimSpace(stmt)
+	}
+	for _, command := range [...]string{"BEGIN", "COMMIT", "ROLLBACK"} {
+		if strings.EqualFold(sql, command) {
+			return command
+		}
+	}
+	return ""
+}
 
 func (dt *dbTracer) TraceQueryStart(
 	ctx context.Context,
 	_ *pgx.Conn,
 	data pgx.TraceQueryStartData,
 ) context.Context {
-	qMD := queryMetadataFromSQL(data.SQL)
-
-	ctx, span := dt.startSpan(ctx, dt.spanName("postgresql.query", qMD),
-		append(dt.queryAttributes(qMD, data.SQL), pgxOperationQuery)...)
+	op := queryOperation(queryMetadataFromSQL(data.SQL), data.SQL)
+	ctx, span := dt.startOperation(ctx, "postgresql.query", op, dt.queryAttributes(data.SQL, pgxOperationQuery)...)
 
 	traceData := &traceQueryData{
 		span:      span,
 		startTime: time.Now(),
 		sql:       data.SQL,
-		qMD:       qMD,
+		op:        op,
 	}
 	if dt.logArgs {
 		traceData.args = data.Args
@@ -48,8 +60,8 @@ func (dt *dbTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.
 	}
 
 	interval := time.Since(traceData.startTime)
-	dt.recordDBOperationHistogramMetric(ctx, "query", traceData.qMD, interval, data.Err)
-	endSpan(traceData.span, data.Err)
+	dt.recordDBOperationHistogramMetric(ctx, "query", traceData.op, interval, data.Err)
+	dt.endSpan(traceData.span, data.Err)
 
 	if !dt.shouldLog(data.Err) {
 		return
@@ -59,10 +71,10 @@ func (dt *dbTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.
 	if data.Err == nil {
 		logAttrs = append(logAttrs, slog.String("commandTag", data.CommandTag.String()))
 	}
-	if traceData.qMD != nil {
+	if traceData.op.query != nil {
 		logAttrs = append(logAttrs,
-			slog.String("query_name", traceData.qMD.name),
-			slog.String("query_command", traceData.qMD.command),
+			slog.String("query_name", traceData.op.query.name),
+			slog.String("query_command", traceData.op.query.command),
 		)
 	}
 	logAttrs = append(logAttrs,

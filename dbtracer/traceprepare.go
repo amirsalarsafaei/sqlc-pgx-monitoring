@@ -12,7 +12,7 @@ import (
 type tracePrepareData struct {
 	span          trace.Span
 	startTime     time.Time
-	qMD           *queryMetadata
+	op            dbOperation
 	sql           string
 	statementName string
 }
@@ -24,17 +24,19 @@ func (dt *dbTracer) TracePrepareStart(
 	_ *pgx.Conn,
 	data pgx.TracePrepareStartData,
 ) context.Context {
-	qMD := queryMetadataFromSQL(data.SQL)
-
-	ctx, span := dt.startSpan(ctx, dt.spanName("postgresql.prepare", qMD),
-		append(dt.queryAttributes(qMD, data.SQL), pgxOperationPrepare, PGXPrepareStmtNameKey.String(data.Name))...)
+	op := dbOperation{query: queryMetadataFromSQL(data.SQL), name: "PREPARE"}
+	if dt.mode != legacyDB && op.query != nil {
+		op.summary = "PREPARE " + op.query.name
+	}
+	ctx, span := dt.startOperation(ctx, "postgresql.prepare", op,
+		dt.queryAttributes(data.SQL, pgxOperationPrepare, PGXPrepareStmtNameKey.String(data.Name))...)
 
 	return context.WithValue(ctx, prepareCtxKey{dt}, &tracePrepareData{
 		span:          span,
 		startTime:     time.Now(),
 		statementName: data.Name,
 		sql:           data.SQL,
-		qMD:           qMD,
+		op:            op,
 	})
 }
 
@@ -49,8 +51,8 @@ func (dt *dbTracer) TracePrepareEnd(
 	}
 
 	interval := time.Since(traceData.startTime)
-	dt.recordDBOperationHistogramMetric(ctx, "prepare", traceData.qMD, interval, data.Err)
-	endSpan(traceData.span, data.Err)
+	dt.recordDBOperationHistogramMetric(ctx, "prepare", traceData.op, interval, data.Err)
+	dt.endSpan(traceData.span, data.Err)
 
 	if !dt.shouldLog(data.Err) {
 		return
