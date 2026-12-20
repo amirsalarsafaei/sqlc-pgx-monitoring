@@ -315,7 +315,11 @@ func (s *IntegrationSuite) TestFailedBatchEndsEveryQuerySpan() {
 
 	queries := s.spansNamed("postgresql.batch.query InsertUsers")
 	s.Require().Len(queries, 3)
-	s.Equal([]codes.Code{codes.Ok, codes.Error, codes.Error}, statusCodes(queries))
+	s.Equal([]codes.Code{codes.Ok, codes.Unset, codes.Unset}, statusCodes(queries))
+	for _, span := range queries[1:] {
+		s.Require().Len(span.Events(), 1)
+		s.Equal("batch query result not reported", span.Events()[0].Name)
+	}
 	s.Equal(uint64(1), s.durationPoint("batch", "InsertUsers", "ERROR").Count)
 }
 
@@ -328,7 +332,10 @@ func (s *IntegrationSuite) TestBatchEarlyError() {
 
 	span := s.requireSpan("postgresql.batch Unencodable")
 	s.Equal(codes.Error, span.Status().Code)
-	s.Equal(codes.Error, s.requireSpan("postgresql.batch.query Unencodable").Status().Code)
+	query := s.requireSpan("postgresql.batch.query Unencodable")
+	s.Equal(codes.Unset, query.Status().Code)
+	s.Require().Len(query.Events(), 1)
+	s.Equal("batch query result not reported", query.Events()[0].Name)
 	s.Equal(uint64(1), s.durationPoint("batch", "Unencodable", "UNKNOWN_ERROR").Count)
 	s.Len(s.logs.withMessage("batch end"), 1)
 }
