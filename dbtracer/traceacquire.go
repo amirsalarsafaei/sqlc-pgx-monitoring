@@ -40,7 +40,7 @@ func (dt *dbTracer) TraceAcquireEnd(ctx context.Context, _ *pgxpool.Pool, data p
 	dt.acquireConnectionHist.Record(ctx, interval.Seconds(),
 		metric.WithAttributes(dt.infoAttrs...),
 		metric.WithAttributes(status))
-	endSpan(traceData.span, data.Err)
+	dt.endSpan(traceData.span, data.Err)
 
 	if !dt.shouldLog(data.Err) {
 		return

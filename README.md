@@ -66,7 +66,7 @@ Pass these options to `dbtracer.NewDBTracer`:
 | `WithLogArgsLenLimit(limit)` | Limits logged string and byte-slice arguments (64 bytes by default). Does not enable argument logging or redact values. |
 | `WithMeterProvider(mp)`, `WithTraceProvider(tp)` | Override the global OpenTelemetry providers. |
 | `WithIncludeSQLText(true)` | Adds `db.query.text` to query, prepare, and batch-query spans. Off by default; does not control logs. |
-| `WithIncludeSpanNameSuffix(true)` | Appends the sqlc name when available, e.g. `postgresql.query GetUser`. Off by default. |
+| `WithIncludeSpanNameSuffix(true)` | Appends the sqlc name or standalone transaction command to legacy span names, e.g. `postgresql.query GetUser` or `postgresql.query BEGIN`. Off by default. |
 | `WithLatencyHistogramConfig(name, unit, description, buckets...)` | Customizes the operation histogram. Nonempty bucket lists replace the defaults. Observations are recorded in seconds, so use `"s"` and bucket boundaries in seconds. |
 
 **Log privacy:** The quick start explicitly disables argument logging because earlier releases enabled it by default. Leaving bound arguments off is not redaction. Logs still include SQL text and error messages, which may contain sensitive data. Keep sensitive values out of SQL literals and review what your log handler exports before enabling argument logging.
@@ -74,6 +74,22 @@ Pass these options to `dbtracer.NewDBTracer`:
 **Log fields:** `duration` is elapsed time (formerly `time`, or `interval` on batch completion). In `slog` JSON output, `time` is the log timestamp.
 
 `poolstatus.Register` also accepts `poolstatus.WithMeterProvider(mp)` and `poolstatus.WithAttributes(attrs...)` to override the meter provider and label pool metrics.
+
+### Database conventions in v1.8.0
+
+**Six-month migration window:** We will maintain legacy and dual (`database/dup`) emission for six calendar months starting on the v1.8.0 release date. The first v1.x minor release after that window will emit only stable database conventions, with no opt-in required. The Go module path will stay the same. Update trace filters and metric selectors before upgrading. Versions already in use will not switch modes automatically.
+
+`dbtracer.NewDBTracer` reads `OTEL_SEMCONV_STABILITY_OPT_IN` once at construction. Following the [OpenTelemetry migration guide](https://opentelemetry.io/docs/specs/semconv/non-normative/db-migration/), existing installations keep their span names and metric labels by default.
+
+| Setting | Example query span | Behavior |
+| --- | --- | --- |
+| Unset | `postgresql.query` | Keeps `db.system` and the existing `db.operation.name` values. Standalone `BEGIN`, `COMMIT`, and `ROLLBACK` are identifiable by `db.operation.name` even with suffixes off. |
+| `database/dup` | `postgresql.query` | Keeps legacy span names and adds stable attributes alongside existing ones. Where the same span key has two meanings, the legacy value wins. Each operation still records one duration sample. |
+| `database` | `GetUser` | Uses `db.system.name` instead of `db.system` and names query spans from `db.query.summary`, not the suffix option. A raw query without a summary falls back to the configured database name. |
+
+To migrate, start with `database/dup`, update filters to use `db.system.name`, `pgx.operation.type`, and `db.query.summary`, then switch to `database`. In a comma-separated list, `database/dup` takes precedence. The `sqlc.*` and `pgx.*` attributes remain available in all modes.
+
+In [stable PostgreSQL mode](https://opentelemetry.io/docs/specs/semconv/database/postgresql/), sqlc names and standalone transaction commands are summaries, not guesses at `db.operation.name` from SQL text. Example spans include `GetUser`, `PREPARE GetUser`, `BATCH InsertUser`, and `COMMIT`. Successful spans use the default `Unset` status. Failures include `error.type` (SQLSTATE when available). SQL text on spans and arguments in logs remain opt-in. `poolstatus` metrics are unchanged.
 
 ## Metrics to start with
 

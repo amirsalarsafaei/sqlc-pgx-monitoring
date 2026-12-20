@@ -101,6 +101,7 @@ func (s *IntegrationSuite) TearDownSuite() {
 }
 
 func (s *IntegrationSuite) SetupTest() {
+	s.T().Setenv("OTEL_SEMCONV_STABILITY_OPT_IN", "")
 	_, err := s.admin.Exec(s.ctx, "TRUNCATE comments, posts, users RESTART IDENTITY CASCADE")
 	s.Require().NoError(err)
 
@@ -173,6 +174,52 @@ func (s *IntegrationSuite) TestQueryWithoutSQLCHeader() {
 	span := s.requireSpan("postgresql.query")
 	s.NotContains(attrs(span), dbtracer.SQLCQueryNameKey)
 	s.Equal(uint64(1), s.durationPoint("query", "", "OK").Count)
+}
+
+func (s *IntegrationSuite) TestTransactionSpanNames() {
+	w := workload{pool: s.pool, queries: s.queries}
+	s.Require().NoError(w.crud(s.ctx))
+
+	begin := s.requireSpan("postgresql.query BEGIN")
+	s.Equal("BEGIN", attrs(begin)[semconv.DBOperationNameKey].AsString())
+	s.requireSpan("postgresql.query CreateUser")
+	commit := s.requireSpan("postgresql.query COMMIT")
+	s.Equal("COMMIT", attrs(commit)[semconv.DBOperationNameKey].AsString())
+	s.Empty(s.spansNamed("postgresql.query"))
+	s.Equal(uint64(2), s.durationPoint("query", "", "OK").Count)
+
+	err := pgx.BeginFunc(s.ctx, s.pool, func(pgx.Tx) error { return pgx.ErrNoRows })
+	s.Require().ErrorIs(err, pgx.ErrNoRows)
+	rollback := s.requireSpan("postgresql.query ROLLBACK")
+	s.Equal("ROLLBACK", attrs(rollback)[semconv.DBOperationNameKey].AsString())
+	s.NotContains(attrs(rollback), dbtracer.SQLCQueryNameKey)
+	s.Equal(uint64(4), s.durationPoint("query", "", "OK").Count)
+}
+
+func (s *IntegrationSuite) TestStableDatabaseConventions() {
+	s.checkDatabaseConventions("database", "CreateUser", "PREPARE CreateUser")
+}
+
+func (s *IntegrationSuite) TestDualDatabaseConventions() {
+	s.checkDatabaseConventions("database/dup", "postgresql.query CreateUser", "postgresql.prepare CreateUser")
+}
+
+func (s *IntegrationSuite) checkDatabaseConventions(mode, queryName, prepareName string) {
+	s.T().Helper()
+	s.T().Setenv("OTEL_SEMCONV_STABILITY_OPT_IN", mode)
+	pool, err := db.NewPool(s.ctx, s.dbConfig.ConnString(), s.newTracer())
+	s.Require().NoError(err)
+	defer pool.Close()
+	_, err = s.queries.CreateUser(s.ctx, pool, "alice", "alice@example.com")
+	s.Require().NoError(err)
+
+	query := s.requireSpan(queryName)
+	s.Equal(query.SpanContext().SpanID(), s.requireSpan(prepareName).Parent().SpanID())
+	s.Equal("postgresql", attrs(query)["db.system.name"].AsString())
+	s.Equal("CreateUser", attrs(query)["db.query.summary"].AsString())
+	point := s.durationPoint("query", "CreateUser", "OK")
+	s.Equal(uint64(1), point.Count)
+	s.Equal(mode == "database/dup", point.Attributes.HasValue("db.system"))
 }
 
 func (s *IntegrationSuite) TestUniqueViolation() {
@@ -268,7 +315,11 @@ func (s *IntegrationSuite) TestFailedBatchEndsEveryQuerySpan() {
 
 	queries := s.spansNamed("postgresql.batch.query InsertUsers")
 	s.Require().Len(queries, 3)
-	s.Equal([]codes.Code{codes.Ok, codes.Error, codes.Error}, statusCodes(queries))
+	s.Equal([]codes.Code{codes.Ok, codes.Unset, codes.Unset}, statusCodes(queries))
+	for _, span := range queries[1:] {
+		s.Require().Len(span.Events(), 1)
+		s.Equal("batch query result not reported", span.Events()[0].Name)
+	}
 	s.Equal(uint64(1), s.durationPoint("batch", "InsertUsers", "ERROR").Count)
 }
 
@@ -281,7 +332,10 @@ func (s *IntegrationSuite) TestBatchEarlyError() {
 
 	span := s.requireSpan("postgresql.batch Unencodable")
 	s.Equal(codes.Error, span.Status().Code)
-	s.Equal(codes.Error, s.requireSpan("postgresql.batch.query Unencodable").Status().Code)
+	query := s.requireSpan("postgresql.batch.query Unencodable")
+	s.Equal(codes.Unset, query.Status().Code)
+	s.Require().Len(query.Events(), 1)
+	s.Equal("batch query result not reported", query.Events()[0].Name)
 	s.Equal(uint64(1), s.durationPoint("batch", "Unencodable", "UNKNOWN_ERROR").Count)
 	s.Len(s.logs.withMessage("batch end"), 1)
 }

@@ -14,7 +14,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
-	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+	legacy "go.opentelemetry.io/otel/semconv/v1.26.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.34.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -44,6 +45,8 @@ type dbTracer struct {
 	connAcquireCounter    metric.Int64Counter
 	connReleaseCounter    metric.Int64Counter
 
+	mode      databaseMode
+	namespace string
 	infoAttrs []attribute.KeyValue
 
 	traceProvider         trace.TracerProvider
@@ -69,9 +72,9 @@ func NewDBTracer(
 		traceProvider:   otel.GetTracerProvider(),
 		logArgsLenLimit: defaultLogArgsLenLimit,
 		latencyHistogramConfig: latencyHistogramConfig{
-			description:      semconv.DBClientOperationDurationDescription,
-			unit:             semconv.DBClientOperationDurationUnit,
-			name:             semconv.DBClientOperationDurationName,
+			description:      legacy.DBClientOperationDurationDescription,
+			unit:             legacy.DBClientOperationDurationUnit,
+			name:             legacy.DBClientOperationDurationName,
 			bucketBoundaries: defaultBucketBoundaries,
 		},
 		logger: slog.Default(),
@@ -119,10 +122,14 @@ func NewDBTracer(
 		return nil, fmt.Errorf("initializing trace connection release meter: %w", err)
 	}
 
-	infoSet := attribute.NewSet(
-		semconv.DBSystemPostgreSQL,
-		semconv.DBNamespace(databaseName),
-	)
+	mode := databaseModeFromEnv()
+	infoAttrs := []attribute.KeyValue{semconv.DBNamespace(databaseName)}
+	if mode != stableDB {
+		infoAttrs = append(infoAttrs, legacy.DBSystemPostgreSQL)
+	}
+	if mode != legacyDB {
+		infoAttrs = append(infoAttrs, semconv.DBSystemNamePostgreSQL)
+	}
 
 	return &dbTracer{
 		logger:                optCtx.logger,
@@ -134,7 +141,9 @@ func NewDBTracer(
 		traceLibraryName:      optCtx.name,
 		includeQueryText:      optCtx.includeSQLText,
 		includeSpanNameSuffix: optCtx.includeSpanNameSuffix,
-		infoAttrs:             infoSet.ToSlice(),
+		mode:                  mode,
+		namespace:             databaseName,
+		infoAttrs:             infoAttrs,
 		acquireConnectionHist: connAcquireHist,
 		connAcquireCounter:    connAcquireMeter,
 		connReleaseCounter:    connReleaseMeter,
@@ -160,20 +169,7 @@ func (dt *dbTracer) startSpan(ctx context.Context, name string, attrs ...attribu
 	)
 }
 
-func sqlcAttributes(qMD *queryMetadata) []attribute.KeyValue {
-	if qMD == nil {
-		return nil
-	}
-
-	return []attribute.KeyValue{
-		SQLCQueryNameKey.String(qMD.name),
-		SQLCQueryCommandKey.String(qMD.command),
-		semconv.DBOperationName(qMD.name),
-	}
-}
-
-func (dt *dbTracer) queryAttributes(qMD *queryMetadata, sql string) []attribute.KeyValue {
-	attrs := sqlcAttributes(qMD)
+func (dt *dbTracer) queryAttributes(sql string, attrs ...attribute.KeyValue) []attribute.KeyValue {
 	if dt.includeQueryText {
 		attrs = append(attrs, semconv.DBQueryText(sql))
 	}
@@ -181,33 +177,32 @@ func (dt *dbTracer) queryAttributes(qMD *queryMetadata, sql string) []attribute.
 	return attrs
 }
 
-func endSpan(span trace.Span, err error) {
+func (dt *dbTracer) endSpan(span trace.Span, err error) {
 	defer span.End()
 
 	if err == nil {
-		span.SetStatus(codes.Ok, "")
+		if dt.mode != stableDB {
+			span.SetStatus(codes.Ok, "")
+		}
 		return
 	}
 
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
 
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		span.SetAttributes(DBStatusCodeKey.String(pgErr.Code))
-	}
+	span.SetAttributes(dt.appendErrorAttributes(nil, err)...)
 }
 
 func (dt *dbTracer) recordDBOperationHistogramMetric(ctx context.Context,
-	pgxOperation string, qMD *queryMetadata, duration time.Duration, err error) {
+	pgxOperation string, op dbOperation, duration time.Duration, err error) {
 	attrs := []attribute.KeyValue{
 		PGXStatusKey.String(pgxMetricStatus(err)),
 		PGXOperationTypeKey.String(pgxOperation),
 	}
 
-	if qMD != nil {
-		attrs = append(attrs, SQLCQueryNameKey.String(qMD.name),
-			SQLCQueryCommandKey.String(qMD.command))
+	attrs = op.appendAttributes(attrs, dt.mode, false)
+	if dt.mode != legacyDB && err != nil {
+		attrs = dt.appendErrorAttributes(attrs, err)
 	}
 
 	dt.dbOperationsHist.Record(ctx, duration.Seconds(),
@@ -234,14 +229,6 @@ func pgxMetricStatus(err error) string {
 	}
 
 	return "UNKNOWN_ERROR"
-}
-
-func (dt *dbTracer) spanName(operationName string, qMD *queryMetadata) string {
-	if !dt.includeSpanNameSuffix || qMD == nil {
-		return operationName
-	}
-
-	return operationName + " " + qMD.name
 }
 
 func (dt *dbTracer) getTracer() trace.Tracer {
